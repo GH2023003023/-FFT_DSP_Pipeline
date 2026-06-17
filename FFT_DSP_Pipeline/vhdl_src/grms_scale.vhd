@@ -31,11 +31,11 @@ entity grms_scale is
    );
    port (
       clk     : in  std_logic;
-      rst_n   : in  std_logic;
-      valid_i : in  std_logic;
-      sum_i   : in  std_logic_vector(ACC_WIDTH-1 downto 0);
-      valid_o : out std_logic;
-      rad_o   : out std_logic_vector(RAD_WIDTH-1 downto 0)
+      rst_n   : in  std_logic;                              -- active-low sync reset
+      valid_i : in  std_logic;                              -- sum_i is valid this cycle (start)
+      sum_i   : in  std_logic_vector(ACC_WIDTH-1 downto 0); -- band sum from the accumulator
+      valid_o : out std_logic;                              -- rad_o valid (valid_i delayed 1 cycle)
+      rad_o   : out std_logic_vector(RAD_WIDTH-1 downto 0)  -- radicand = sum_i * CQ2
    );
 end entity grms_scale;
 
@@ -43,6 +43,7 @@ architecture rtl of grms_scale is
 begin
 
    process (clk)
+      -- Full-width product: a (ACC_WIDTH x CQ2_BITS) multiply needs ACC_WIDTH+CQ2_BITS bits.
       variable prod : unsigned(ACC_WIDTH+CQ2_BITS-1 downto 0);
    begin
       if rising_edge(clk) then
@@ -50,9 +51,13 @@ begin
             valid_o <= '0';
             rad_o   <= (others => '0');
          else
+            -- One registered multiply: scale the band sum by the integer constant CQ2.
+            -- CQ2 = round(C * 2^(2*FRAC_BITS)), so rad already carries the 2^48 factor
+            -- that makes the later square root come out in Q(FRAC_BITS).
             prod    := unsigned(sum_i) * to_unsigned(CQ2, CQ2_BITS);
+            -- resize to RAD_WIDTH (= ACC_WIDTH+CQ2_BITS here, so no bits are lost).
             rad_o   <= std_logic_vector(resize(prod, RAD_WIDTH));
-            valid_o <= valid_i;
+            valid_o <= valid_i;   -- pass valid through with the same 1-cycle latency as the data
          end if;
       end if;
    end process;

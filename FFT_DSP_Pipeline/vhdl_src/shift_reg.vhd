@@ -12,15 +12,15 @@
 --------------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
-use ieee.numeric_std.all;
+use ieee.numeric_std.all;          -- unsigned counters for the address pointers
 
 library work;
-use work.fft_pkg.all;
+use work.fft_pkg.all;              -- clog2() to size the pointers from LEN
 
 entity shift_reg is
    generic (
-      WIDTH : positive := 24;
-      LEN   : positive := 512
+      WIDTH : positive := 24;      -- bits per sample carried through the delay
+      LEN   : positive := 512      -- delay length: output = input from LEN cycles ago
    );
    port (
       clk    : in  std_logic;                            -- clock
@@ -31,24 +31,30 @@ end entity shift_reg;
 
 architecture rtl of shift_reg is
 
-   constant AW      : natural                   := clog2(LEN);
-   constant LEN_MAX : unsigned(AW-1 downto 0)    := to_unsigned(LEN-1, AW);
+   constant AW      : natural                   := clog2(LEN);          -- address width needed for LEN words
+   constant LEN_MAX : unsigned(AW-1 downto 0)    := to_unsigned(LEN-1, AW);  -- highest valid address (wrap point)
 
-   signal addr   : unsigned(AW-1 downto 0) := (others => '0');
-   signal rdaddr : unsigned(AW-1 downto 0) := to_unsigned(1, AW);
+   -- Two free-running circular pointers into the RAM. The read pointer starts
+   -- one location ahead of the write pointer, so it always points at the word
+   -- written LEN cycles earlier -- that is what creates the LEN-cycle delay.
+   signal addr   : unsigned(AW-1 downto 0) := (others => '0');   -- write pointer (starts at 0)
+   signal rdaddr : unsigned(AW-1 downto 0) := to_unsigned(1, AW);-- read pointer (starts one ahead)
 
 begin
 
+   -- Advance both pointers every clock, wrapping back to 0 after LEN_MAX so they
+   -- cycle through the RAM forever. They stay one apart, so they are never equal
+   -- (no read/write address collision -> both enables can stay high in the RAM).
    process (clk)
    begin
       if rising_edge(clk) then
-         if addr = LEN_MAX then
+         if addr = LEN_MAX then          -- write pointer wrap-around
             addr <= (others => '0');
          else
             addr <= addr + 1;
          end if;
 
-         if rdaddr = LEN_MAX then
+         if rdaddr = LEN_MAX then        -- read pointer wrap-around
             rdaddr <= (others => '0');
          else
             rdaddr <= rdaddr + 1;
@@ -56,6 +62,9 @@ begin
       end if;
    end process;
 
+   -- Back the delay line with the dual-port RAM: write the new sample at 'addr'
+   -- while reading the oldest sample at 'rdaddr'. Both clocks are the same 'clk'
+   -- here, and both enables are tied high since the pointers never collide.
    u_ram : entity work.ram
       generic map (
          WIDTH => WIDTH,

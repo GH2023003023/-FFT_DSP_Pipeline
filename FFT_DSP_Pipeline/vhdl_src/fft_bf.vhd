@@ -26,43 +26,51 @@ use work.fft_pkg.all;
 
 entity fft_bf is
    generic (
-      WIDTH : positive := 24;
-      N     : positive := 1024;
-      STAGE : natural  := 0
+      WIDTH : positive := 24;    -- data path width
+      N     : positive := 1024;  -- FFT size (power of 4)
+      STAGE : natural  := 0      -- which stage this is (0 = first/widest delays)
    );
    port (
-      clk       : in  std_logic;
-      srst_n    : in  std_logic;
-      carry_in  : in  std_logic;
-      carry_out : out std_logic;
-      ctr_i     : in  std_logic_vector(clog2(N)-1 downto 0);
-      ctr_o     : out std_logic_vector(clog2(N)-1 downto 0);
-      x_re_i    : in  signed(WIDTH-1 downto 0);
-      x_im_i    : in  signed(WIDTH-1 downto 0);
-      z_re_o    : out signed(WIDTH-1 downto 0);
-      z_im_o    : out signed(WIDTH-1 downto 0)
+      clk       : in  std_logic;                              -- system clock
+      srst_n    : in  std_logic;                              -- synchronous active-low reset
+      carry_in  : in  std_logic;                              -- incoming "valid"
+      carry_out : out std_logic;                              -- "valid" out, delayed through both cells
+      ctr_i     : in  std_logic_vector(clog2(N)-1 downto 0);  -- input sample counter (drives the selects)
+      ctr_o     : out std_logic_vector(clog2(N)-1 downto 0);  -- regenerated counter for the next stage / twiddle ROM
+      x_re_i    : in  signed(WIDTH-1 downto 0);               -- stage input, real
+      x_im_i    : in  signed(WIDTH-1 downto 0);               -- stage input, imag
+      z_re_o    : out signed(WIDTH-1 downto 0);               -- stage output, real
+      z_im_o    : out signed(WIDTH-1 downto 0)                -- stage output, imag
    );
 end entity fft_bf;
 
 architecture rtl of fft_bf is
 
-   constant NB     : natural := clog2(N);
-   constant STAGES : natural := clog2(N) / 2;
+   constant NB     : natural := clog2(N);      -- number of index bits = log2(N)
+   constant STAGES : natural := clog2(N) / 2;  -- number of radix-2^2 stages (each consumes 2 index bits)
 
-   signal sel1      : std_logic;
-   signal sel2      : std_logic;
+   signal sel1      : std_logic;  -- select for the bfi cell (and twiddle-select for bfii)
+   signal sel2      : std_logic;  -- select for the bfii cell
+   -- ctrii is a locally regenerated counter, delayed relative to ctr_i so that
+   -- sel2 lines up with the data once it reaches the second (bfii) cell.
    signal ctrii     : unsigned(NB-1 downto 0) := (others => '0');
+   -- ctr_o_int is regenerated again, delayed once more, to hand a correctly timed
+   -- index counter to the following stage / its twiddle ROM.
    signal ctr_o_int : unsigned(NB-1 downto 0) := (others => '0');
 
-   signal z_re      : signed(WIDTH-1 downto 0);
-   signal z_im      : signed(WIDTH-1 downto 0);
-   signal carry_int : std_logic;
+   signal z_re      : signed(WIDTH-1 downto 0);  -- bfi -> bfii data, real
+   signal z_im      : signed(WIDTH-1 downto 0);  -- bfi -> bfii data, imag
+   signal carry_int : std_logic;                 -- bfi -> bfii "valid"
 
 begin
 
-   sel1 <= ctr_i(NB-1 - 2*STAGE);
-   sel2 <= ctrii(NB-2 - 2*STAGE);
+   -- The select bits are taken from progressively lower index bits as STAGE grows:
+   -- each radix-2^2 stage handles the next pair of bits of the sample index.
+   sel1 <= ctr_i(NB-1 - 2*STAGE);   -- top remaining bit drives bfi (and bfii's twiddle)
+   sel2 <= ctrii(NB-2 - 2*STAGE);   -- next bit (from the delayed counter) drives bfii
 
+   -- Type-I cell: delay line is 2^(2*(STAGES-STAGE)-1) deep -- the larger half
+   -- of this stage's delay. It halves every stage as STAGE increases.
    bfi : entity work.fft_bfi
       generic map (
          WIDTH         => WIDTH,
@@ -80,6 +88,8 @@ begin
          z_im_o    => z_im
       );
 
+   -- Type-II cell: delay line 2^(2*(STAGES-STAGE)-2) deep -- half of the bfi
+   -- depth. It receives bfi's output, and sel1 doubles as its -j twiddle select.
    bfii : entity work.fft_bfii
       generic map (
          WIDTH         => WIDTH,
@@ -88,19 +98,24 @@ begin
       port map (
          clk       => clk,
          srst_n    => srst_n,
-         carry_in  => carry_int,
+         carry_in  => carry_int,     -- valid chained from bfi
          carry_out => carry_out,
          sel_i     => sel2,
-         tsel_i    => sel1,
-         x_re_i    => z_re,
+         tsel_i    => sel1,          -- bfi's select also chooses the -j multiply here
+         x_re_i    => z_re,          -- data chained from bfi
          x_im_i    => z_im,
          z_re_o    => z_re_o,
          z_im_o    => z_im_o
       );
 
+   -- Counter regeneration. Each counter starts at 0 and only begins counting once
+   -- its trigger select first goes high; thereafter it free-runs (wrapping mod N).
+   -- This recreates the sample index, delayed to match where the data now is, so
+   -- downstream selects/twiddle addresses stay aligned with the pipeline.
    process (clk)
    begin
       if rising_edge(clk) then
+         -- ctrii: starts when sel1 first sees a '1', feeds sel2 for the bfii cell
          if ctrii = 0 then
             if sel1 = '1' then
                ctrii <= to_unsigned(1, NB);
@@ -109,6 +124,7 @@ begin
             ctrii <= ctrii + 1;
          end if;
 
+         -- ctr_o_int: starts one step later (on sel2), becomes this stage's ctr_o
          if ctr_o_int = 0 then
             if sel2 = '1' then
                ctr_o_int <= to_unsigned(1, NB);
@@ -119,6 +135,6 @@ begin
       end if;
    end process;
 
-   ctr_o <= std_logic_vector(ctr_o_int);
+   ctr_o <= std_logic_vector(ctr_o_int);   -- aligned index counter for the next stage / twiddle ROM
 
 end architecture rtl;

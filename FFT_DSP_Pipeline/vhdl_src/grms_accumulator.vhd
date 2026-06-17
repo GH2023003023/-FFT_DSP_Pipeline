@@ -24,65 +24,75 @@ use ieee.numeric_std.all;
 
 entity grms_accumulator is
    generic (
-      MAG_WIDTH : positive := 48;
-      BIN_WIDTH : positive := 10;
-      ACC_WIDTH : positive := 72;
-      N         : positive := 1024;
-      BIN_MIN   : natural  := 0;
-      BIN_MAX   : natural  := 256
+      MAG_WIDTH : positive := 48;   -- bits per mag^2 sample (each < 2^47)
+      BIN_WIDTH : positive := 10;   -- bits in the bin index
+      ACC_WIDTH : positive := 72;   -- running-sum width (oversized for safety)
+      N         : positive := 1024; -- FFT size; last bin index is N-1
+      BIN_MIN   : natural  := 0;    -- lowest bin counted toward the sum
+      BIN_MAX   : natural  := 256   -- highest bin counted toward the sum
    );
    port (
       clk     : in  std_logic;
-      rst_n   : in  std_logic;
-      valid_i : in  std_logic;
-      bin_i   : in  std_logic_vector(BIN_WIDTH-1 downto 0);
-      mag_i   : in  unsigned(MAG_WIDTH-1 downto 0);
-      sum_o   : out std_logic_vector(ACC_WIDTH-1 downto 0);
-      done_o  : out std_logic
+      rst_n   : in  std_logic;                              -- active-low sync reset
+      valid_i : in  std_logic;                              -- a real (bin,mag) beat this cycle
+      bin_i   : in  std_logic_vector(BIN_WIDTH-1 downto 0); -- index of the current bin
+      mag_i   : in  unsigned(MAG_WIDTH-1 downto 0);         -- mag^2 of the current bin
+      sum_o   : out std_logic_vector(ACC_WIDTH-1 downto 0); -- finished band sum (held until next frame)
+      done_o  : out std_logic                               -- 1-cycle pulse when sum_o is valid
    );
 end entity grms_accumulator;
 
 architecture rtl of grms_accumulator is
 
+   -- Running accumulator: the partial Σ mag^2 built up across the current frame.
    signal acc : unsigned(ACC_WIDTH-1 downto 0) := (others => '0');
 
 begin
 
    process (clk)
-      variable bin_u    : unsigned(BIN_WIDTH-1 downto 0);
-      variable is_start : boolean;
-      variable is_last  : boolean;
-      variable in_rng   : boolean;
-      variable base     : unsigned(ACC_WIDTH-1 downto 0);
-      variable new_acc  : unsigned(ACC_WIDTH-1 downto 0);
+      variable bin_u    : unsigned(BIN_WIDTH-1 downto 0); -- bin index as a number
+      variable is_start : boolean;                        -- true on the frame's first bin (bin 0)
+      variable is_last  : boolean;                        -- true on the frame's last bin (bin N-1)
+      variable in_rng   : boolean;                        -- true if this bin is inside the band
+      variable base     : unsigned(ACC_WIDTH-1 downto 0); -- value to add this bin onto
+      variable new_acc  : unsigned(ACC_WIDTH-1 downto 0); -- accumulator value after this bin
    begin
       if rising_edge(clk) then
          if rst_n = '0' then
+            -- Reset: clear the running sum and the published outputs.
             acc    <= (others => '0');
             sum_o  <= (others => '0');
             done_o <= '0';
          else
-            done_o <= '0';
+            done_o <= '0';   -- done is a pulse: default low, raised only on the last bin
 
+            -- Decode this beat from the bin index (the frame's timing is derived
+            -- purely from which bin is presented, not from a separate start signal).
             bin_u    := unsigned(bin_i);
-            is_start := (valid_i = '1') and (bin_u = 0);
-            is_last  := (valid_i = '1') and (to_integer(bin_u) = N-1);
-            in_rng   := (to_integer(bin_u) >= BIN_MIN) and (to_integer(bin_u) <= BIN_MAX);
+            is_start := (valid_i = '1') and (bin_u = 0);                -- bin 0 begins a new frame
+            is_last  := (valid_i = '1') and (to_integer(bin_u) = N-1);  -- bin N-1 ends the frame
+            in_rng   := (to_integer(bin_u) >= BIN_MIN) and (to_integer(bin_u) <= BIN_MAX); -- band test
 
+            -- On the first bin, restart from zero (clear is "fused" into this add,
+            -- so bin 0's own mag^2 is included). Otherwise keep accumulating.
             if is_start then
                base := (others => '0');
             else
                base := acc;
             end if;
 
+            -- Add this bin's mag^2 only if it is a valid in-band beat; resize widens
+            -- the MAG_WIDTH sample up to the ACC_WIDTH accumulator before adding.
             if (valid_i = '1') and in_rng then
                new_acc := base + resize(mag_i, ACC_WIDTH);
             else
                new_acc := base;
             end if;
 
-            acc <= new_acc;
+            acc <= new_acc;   -- register the updated running sum for the next cycle
 
+            -- On the last bin of the frame, all in-band bins have already been
+            -- added, so publish the completed sum and pulse done for one cycle.
             if is_last then
                sum_o  <= std_logic_vector(new_acc);
                done_o <= '1';
